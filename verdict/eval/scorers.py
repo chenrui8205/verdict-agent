@@ -62,19 +62,34 @@ def _txt_features(text: str) -> dict[str, float]:
     }
 
 
+def _num(x, default: float = 0.0) -> float:
+    """NaN/None-safe float (pandas reads missing parquet floats as NaN, and
+    `NaN or 0.0` returns NaN because NaN is truthy)."""
+    try:
+        v = float(x)
+        return default if math.isnan(v) else v
+    except (TypeError, ValueError):
+        return default
+
+
+def _str(x) -> str:
+    return x if isinstance(x, str) else ""
+
+
 def extract_features(market: Market) -> dict[str, float]:
     """All engineered features (leakage-free), unified across platforms."""
-    text = f"{market.get('question', '')} {market.get('l3_text', '')}"
+    text = f"{_str(market.get('question'))} {_str(market.get('l3_text'))}"
     l2 = market.l2_data or {}
     platform = market.get("platform", "polymarket")
-    category = market.get("category") or "other"
+    cat = market.get("category")
+    category = cat if isinstance(cat, str) and cat else "other"
 
     f = _txt_features(text)
-    f["log_volume"] = math.log1p(market.get("volume_usd") or 0.0) / 15.0
+    f["log_volume"] = math.log1p(_num(market.get("volume_usd"))) / 15.0
 
     # --- L2: source governance ---
     if platform == "polymarket":
-        source_governed = float(l2.get("source_pin_strength", 0.0))
+        source_governed = _num(l2.get("source_pin_strength"))
         is_vague = 1.0 if l2.get("is_vague_source") else 0.0
         has_5050 = 1.0 if l2.get("has_5050_default") else 0.0
         has_pmap = 1.0 if l2.get("has_p_mapping") else 0.0
@@ -86,7 +101,7 @@ def extract_features(market: Market) -> dict[str, float]:
         has_pmap = 0.0
     f["source_governed"] = source_governed
     f["is_vague_source"] = is_vague
-    f["has_late_clarification"] = 1.0 if market.get("has_late_clarification") else 0.0
+    f["has_late_clarification"] = 1.0 if market.get("has_late_clarification") is True else 0.0
 
     # --- L1: rulebook governance prior ---
     prior = _L1_PRIOR.get(platform, {}).get(category, 0.45)
@@ -172,9 +187,14 @@ class LayeredScorer:
         return self.clf.predict_proba(self.scaler.transform(X))[:, 1]
 
 
+def band(score: int) -> str:
+    return ("Contested" if score >= 70 else "Elevated" if score >= 50
+            else "Watch" if score >= 25 else "Clean")
+
+
 # ---- the stub score(market) deliverable (rich verdict shape) ----
 def verdict(market: Market, scorer: LayeredScorer, base: BaseRateScorer) -> dict:
-    """Full verdict for one market — the shape the API/MCP layer will serve.
+    """Full verdict for one market — the shape the API/MCP layer serves.
     Decomposition into atomic conditions is heuristic here (LLM is M2)."""
     f = extract_features(market)
     p = float(scorer.predict_proba([market])[0])
@@ -182,33 +202,79 @@ def verdict(market: Market, scorer: LayeredScorer, base: BaseRateScorer) -> dict
                                     + f["has_subjective_quantifier"] * 0.3)))
     governance_gap = int(100 * (1 - f["source_governed"]) * (0.5 + 0.5 * f["is_vague_source"]))
     dispute_model = int(100 * p)
-    score = int(round(0.3 * ambiguity + 0.3 * governance_gap + 0.4 * dispute_model))
+    score = min(100, int(round(0.3 * ambiguity + 0.3 * governance_gap + 0.4 * dispute_model)))
+    conditions = _decompose(market)
+    conflict = bool(f["is_vague_source"] and f["rulebook_governance"] > 0.6)
+    cat_base = round(base.rates.get(market.get("category"), base.global_rate), 4)
     return {
-        "score": min(100, score),
+        "id": market.get("market_id"),
+        "platform": market.get("platform"),
+        "question": market.get("question"),
+        "category": market.get("category"),
+        "score": score,
+        "band": band(score),
         "subscores": {"ambiguity": ambiguity, "governance_gap": governance_gap,
                       "dispute_model": dispute_model},
         "dispute_probability": round(p, 4),
-        "cross_layer_conflict": bool(f["is_vague_source"] and f["rulebook_governance"] > 0.6),
-        "conditions": _decompose(market),
+        "cross_layer_conflict": conflict,
+        "l3_text": market.get("l3_text", ""),
+        "conditions": conditions,
+        "risky_clauses": [c for c in conditions if c["status"] == "ambiguous" and not c["governed_by"]],
+        "governing_layers": _governing_layers(market, f),
+        "yes_price": market.get("yes_price"),
+        "volume_usd": market.get("volume_usd"),
         "calibration": {
             "corpus": market.get("corpus"),
-            "category_base_rate": round(base.rates.get(market.get("category"), base.global_rate), 4),
+            "category_base_rate": cat_base,
+            "model_version": "stub-logistic@0.0.1",
+            "rules_version": "uma-moov2+kalshi-rulebook@2026-06",
         },
     }
 
 
+def _governing_layers(market: Market, f: dict) -> dict:
+    platform = market.get("platform")
+    l2 = market.l2_data or {}
+    if platform == "polymarket":
+        l1 = {"name": "UMA ManagedOptimisticOracleV2 (MOOv2)",
+              "detail": "Whitelisted proposers, open disputes; YES_OR_NO_QUERY p1/p2/p3 "
+                        "+ p4 'unresolvable→50/50'; DVM is final adjudicator.",
+              "governance": round(f["rulebook_governance"], 2)}
+        pinned = (l2.get("source_pin_strength", 0) or 0) >= 0.5
+        l2v = {"name": "On-chain UMA ancillary data",
+               "pinned": pinned, "pin_strength": l2.get("source_pin_strength", 0.0),
+               "source": l2.get("resolution_source") or ("pinned source/snapshot" if pinned
+                                                          else "no concrete source pinned")}
+    else:
+        l1 = {"name": "Kalshi Rulebook (CFTC-overseen)",
+              "detail": "Centralized determination; source-unavailability fallback, "
+                        "published corrections, voiding under CFTC oversight.",
+              "governance": round(f["rulebook_governance"], 2)}
+        srcs = [s.get("name") for s in (l2.get("settlement_sources") or []) if s.get("name")]
+        l2v = {"name": "Series settlement terms", "pinned": bool(srcs),
+               "source": ", ".join(srcs) if srcs else "no named settlement source"}
+    return {"L1": l1, "L2": l2v,
+            "L3": {"name": "Per-market text", "chars": len(market.get("l3_text", "") or "")}}
+
+
 def _decompose(market: Market) -> list[dict]:
-    """Heuristic clause split (placeholder for the M2 LangGraph Decompose node)."""
+    """Heuristic clause split with char spans (placeholder for the M2 Decompose node)."""
     text = market.get("l3_text", "") or ""
-    parts = [s.strip() for s in re.split(r"(?<=[.;])\s+", text) if len(s.strip()) > 12][:6]
+    parts = [s.strip() for s in re.split(r"(?<=[.;])\s+", text) if len(s.strip()) > 12][:8]
     l2 = market.l2_data or {}
     governed = (l2.get("source_pin_strength", 0) or 0) >= 0.5 or l2.get("named_source")
-    out = []
-    for i, p in enumerate(parts):
-        ambiguous = bool(_CUES.search(p) or _DISCRETION.search(p))
+    out, cursor = [], 0
+    for i, part in enumerate(parts):
+        start = text.find(part, cursor)
+        end = start + len(part) if start >= 0 else None
+        if start >= 0:
+            cursor = end
+        ambiguous = bool(_CUES.search(part) or _DISCRETION.search(part))
         out.append({
-            "idx": i, "text": p,
+            "idx": i, "text": part,
+            "type": "trigger_event" if ambiguous else "subject",
             "status": "ambiguous" if ambiguous else "clear",
-            "governed_by": "L2 source pin" if governed else None,
+            "governed_by": "L2 source pin" if (governed and not _DISCRETION.search(part)) else None,
+            "span_start": start if start >= 0 else None, "span_end": end,
         })
     return out

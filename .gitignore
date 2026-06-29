@@ -15,5 +15,10 @@ eval/*.parquet
 .env
 *.local
 
+# web (TypeScript UI)
+web/node_modules/
+web/dist/
+verdict/serve/web_dist/
+
 # os
 .DS_Store

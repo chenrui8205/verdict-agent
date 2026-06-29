@@ -80,6 +80,49 @@ uv run python -m verdict.eval.run
 later milestones (it degrades gracefully if Homebrew/OrbStack are absent — M0
 needs neither).
 
+## Run the app (REST API + trader-terminal UI)
+
+The serving layer (M3) scores markets and the React/TypeScript UI (M4) renders
+them. By default it scores **live open markets** (the real product surface);
+if `data/live_markets.parquet` isn't present it falls back to the resolved
+backtest so you can see the model flag the disputes it actually caught.
+
+```bash
+# 1. build the UI once (needs Node 18+; emits into verdict/serve/web_dist)
+npm --prefix web install
+npm --prefix web run build
+
+# 2. start the API + UI (one process) and open http://localhost:8000
+uv run uvicorn verdict.serve.app:app --port 8000
+
+# 3. (optional) pull + score a fresh batch of live open markets
+uv run python -m verdict.serve.live --poly 400 --kalshi 400
+#    …or click "↻ refresh live" in the UI.
+```
+
+**Hot-reload dev mode** (Vite on :5173 proxies `/v1` to the API on :8000):
+
+```bash
+uv run uvicorn verdict.serve.app:app --port 8000     # terminal 1
+npm --prefix web run dev                              # terminal 2 -> http://localhost:5173
+```
+
+### REST API (read-only)
+
+| endpoint | what |
+|---|---|
+| `GET /v1/markets?platform=&min_score=&conflict=&sort=&q=` | ranked feed |
+| `GET /v1/markets/{id}/risk` | full verdict — 3 layers, conditions, calibration |
+| `GET /v1/conflicts` | cross-layer-conflict feed (highest signal) |
+| `GET /v1/stats` | feed + model/rules summary |
+| `POST /v1/refresh` | re-pull + re-score the live open-market feed |
+
+The UI shows: a ranked market list with risk badges + conflict pips; a detail
+panel with the L3 text **risky clauses highlighted inline**, the **L1/L2/L3
+governing-rule stack** (and whether L2 is pinned), the atomic-condition breakdown
+tagged **governed / ungoverned**, and the calibration block. It holds no business
+logic — it only renders API responses.
+
 ## Guardrails (non-negotiable)
 
 - **Read-only.** No order placement, custody, or inventory.
