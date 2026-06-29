@@ -1,0 +1,23 @@
+name: eval-gate
+# A scoring change merges only if it does NOT regress PR-AUC or recall@k on EITHER
+# corpus (UMA or Kalshi). This is the M0 contract: the eval gates merges.
+on:
+  pull_request:
+    paths:
+      - "verdict/eval/**"
+      - "verdict/ingest/**"
+      - "verdict/taxonomy.py"
+      - "verdict/schema.py"
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: uv sync
+      # Rebuild small REAL corpora (public APIs, no keys). Cache in CI for speed.
+      - run: uv run python -m verdict.eval.build_kalshi --max-markets 4000
+      - run: uv run python -m verdict.eval.build_uma --max-markets 5000
+      # Fail the job on any PR-AUC / recall@k regression vs the committed baseline.
+      - run: uv run python -m verdict.eval.run --check

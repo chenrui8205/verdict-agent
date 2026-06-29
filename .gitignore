@@ -1,0 +1,19 @@
+# python / uv
+.venv/
+__pycache__/
+*.pyc
+.python-version
+
+# raw data caches (real data is re-fetchable from public APIs)
+data/
+
+# the parquet corpora are build artifacts — re-buildable from the pullers.
+# Track baseline_metrics.json (the CI gate) but not the large parquets.
+eval/*.parquet
+
+# env / secrets
+.env
+*.local
+
+# os
+.DS_Store
